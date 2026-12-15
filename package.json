@@ -1,0 +1,123 @@
+{
+  "name": "polaris-files",
+  "displayName": "北极星工作台",
+  "description": "在 VS Code 中浏览和编辑北极星文件，打开 Linux 终端。",
+  "publisher": "local-pku-tools",
+  "version": "2.0.2",
+  "dependencies": {
+    "ssh2": "1.17.0"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onFileSystem:pkusftp",
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": true,
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "受限模式只显示未连接的目录和工作区信任入口。连接和读写需要受信任的工作区。"
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "polarisFiles.connect",
+        "category": "北极星",
+        "title": "连接北极星",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "polarisFiles.viaSSH",
+        "category": "北极星",
+        "title": "使用系统 SSH 连接"
+      },
+      {
+        "command": "polarisFiles.viaSubsystem",
+        "category": "北极星",
+        "title": "使用标准 SFTP 连接"
+      },
+      {
+        "command": "polarisFiles.open",
+        "category": "北极星",
+        "title": "添加远程目录"
+      },
+      {
+        "command": "polarisFiles.refresh",
+        "category": "北极星",
+        "title": "刷新文件树"
+      },
+      {
+        "command": "polarisFiles.disconnect",
+        "category": "北极星",
+        "title": "断开文件连接"
+      },
+      {
+        "command": "polarisFiles.local",
+        "category": "北极星",
+        "title": "添加本地文件夹",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "polarisFiles.terminal",
+        "category": "北极星",
+        "title": "打开 Linux 终端",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "polarisFiles.download",
+        "category": "北极星",
+        "title": "下载到本机…"
+      },
+      {
+        "command": "polarisFiles.upload",
+        "category": "北极星",
+        "title": "上传到此目录…"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "polarisFiles.connect",
+          "when": "view == workbench.explorer.fileView && polarisFiles.here && !polarisFiles.online",
+          "group": "navigation@2"
+        },
+        {
+          "command": "polarisFiles.terminal",
+          "when": "view == workbench.explorer.fileView && polarisFiles.online",
+          "group": "navigation@3"
+        },
+        {
+          "command": "polarisFiles.local",
+          "when": "view == workbench.explorer.fileView && polarisFiles.here",
+          "group": "navigation@4"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "polarisFiles.download",
+          "when": "resourceScheme == pkusftp && !explorerResourceIsFolder && polarisFiles.online",
+          "group": "navigation@5"
+        },
+        {
+          "command": "polarisFiles.upload",
+          "when": "resourceScheme == pkusftp && explorerResourceIsFolder && polarisFiles.online",
+          "group": "navigation@5"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node tests/sftp.cjs && node tests/shared.cjs",
+    "build": "pwsh -NoProfile -File scripts/build.ps1"
+  }
+}
