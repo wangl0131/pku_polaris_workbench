@@ -4,7 +4,7 @@
 
 ## 开始使用
 
-1. 解压下载包。在 PowerShell 中确认 `ssh pku-polaris` 能登录自己的节点。首次使用请先看[配置示例](./templates/ssh-config.example)和[配置步骤](./快速开始.md)。
+1. 解压下载包。在 PowerShell 中确认 `ssh pku-polaris` 能登录自己的节点。首次使用请先看ssh-config.example和快速开始.md。
 2. 在 VS Code 扩展面板的「…」菜单选择「从 VSIX 安装」，选中解压出的 `.vsix`。
 3. 打开解压出的 `北极星工作台.code-workspace`，点击左下角 **连接北极星**。认证后展开「北极星 · 远程主目录」。
 
