@@ -2,8 +2,6 @@
 
 在 VS Code 里打开北京大学北极星集群的文件树，编辑远程文件，并在同一窗口使用 Linux 终端。适用于 Windows 的非官方扩展，独立于 Remote - SSH。
 
-**[下载 Windows 安装包 · v2.0.2](./releases/polaris-workbench-2.0.2-windows.zip?raw=1)**　·　[快速开始](./QUICKSTART.md)　·　[SHA-256](./releases/SHA256SUMS.txt)
-
 ## 开始使用
 
 1. 解压下载包。在 PowerShell 中确认 `ssh pku-polaris` 能登录自己的节点。首次使用请先看[配置示例](./templates/ssh-config.example)和[配置步骤](./QUICKSTART.md)。
@@ -16,7 +14,6 @@
 | 打开 Linux 终端 | 连接后自动打开，关闭后点状态栏「终端」 |
 | 同时浏览本地项目 | 点「本地文件夹」，选择任意本机目录 |
 | 传输单个文件 | 右键远程文件下载，右键远程目录上传 |
-| 切换登录方式 | 按 F1，选择「北极星: 使用系统 SSH 连接」 |
 
 共享 SSH 会尝试复用一次认证。平台可能要求多次认证，也可能限制会话。使用前请确认有相应权限。文件大小上限为 16 MiB，扩展不提供远程删除功能。
 
