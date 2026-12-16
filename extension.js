@@ -2,18 +2,31 @@
 const vscode = require('vscode'),
   fs = require('node:fs'),
   { spawn } = require('node:child_process');
-const { Session } = require('./sftp');
+const { Session, err } = require('./sftp');
 const { Files, scheme } = require('./provider');
-const { profile, authenticate, sharedFiles, terminalPty } = require('./shared');
-const { basename, join } = require('node:path');
+const { authenticate, sharedFiles, terminalPty } = require('./shared');
+const {
+  sshExe,
+  validAlias,
+  validUsername,
+  listAliases,
+  managedTarget,
+  existingTarget,
+  sharedProfile,
+} = require('./ssh');
+const { isIPv4 } = require('node:net');
+const { basename, isAbsolute, join, normalize } = require('node:path');
 const win = vscode.window,
   ws = vscode.workspace,
   cmd = vscode.commands;
-const sshExe = join(process.env.SystemRoot || process.env.windir, 'System32', 'OpenSSH', 'ssh.exe');
 const root = vscode.Uri.from({ scheme, authority: 'home', path: '/' });
 const getRoots = () => (ws.workspaceFolders || []).filter((f) => f.uri.scheme === scheme);
+const connectionKey = 'connection';
+const defaultHost = '10.100.1.89';
+const refreshSetting = 'polarisFiles.refreshInterval';
+const defaultRefreshSeconds = 8;
 
-function newSession(notify, viaSSH) {
+function newSession(notify, viaSSH, target) {
   if (!ws.isTrusted) throw Error('工作区处于受限模式。请先核对工作区信任设置。');
   const exe = sshExe;
   const bases = [
@@ -25,8 +38,8 @@ function newSession(notify, viaSSH) {
       ['ucrt64', 'mingw64'].map((d) => join(base, 'Git', d, 'bin', 'git-askpass.exe')),
     )
     .find((f) => fs.existsSync(f));
-  if (!git || !fs.existsSync(exe)) throw Error('请检查本机的 Windows OpenSSH 和 Git for Windows。');
-  let ask = fs.realpathSync.native(git);
+  if (!fs.existsSync(exe)) throw Error('请检查本机的 Windows OpenSSH 客户端。');
+  let ask = git && fs.realpathSync.native(git);
   const short = join(
     process.env.SystemDrive || 'C:',
     'PROGRA~1',
@@ -35,13 +48,13 @@ function newSession(notify, viaSSH) {
     'bin',
     'GIT-AS~1.EXE',
   );
-  if (fs.existsSync(short) && fs.realpathSync.native(short) === ask)
+  if (ask && fs.existsSync(short) && fs.realpathSync.native(short) === ask)
     ask = short.replaceAll('/', '\\');
   // Fixed command corresponding to the remote server path supported by sftp -s.
   // No path or command supplied by a workspace is executed.
   const remote = viaSSH
-    ? ['pku-polaris', '/usr/libexec/openssh/sftp-server']
-    : ['-s', 'pku-polaris', 'sftp'];
+    ? [target.alias, '/usr/libexec/openssh/sftp-server']
+    : ['-s', target.alias, 'sftp'];
   const proc = spawn(
     exe,
     [
@@ -49,10 +62,14 @@ function newSession(notify, viaSSH) {
       '-T',
       '-a',
       '-x',
+      ...target.options,
       '-o',
       'ClearAllForwardings=yes',
       '-o',
+      'RemoteCommand=none',
+      '-o',
       'StrictHostKeyChecking=yes',
+      ...(ask ? [] : ['-o', 'BatchMode=yes']),
       '-o',
       'NumberOfPasswordPrompts=1',
       '-o',
@@ -68,10 +85,10 @@ function newSession(notify, viaSSH) {
       windowsHide: true,
       cwd: process.env.USERPROFILE,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, SSH_ASKPASS: ask, SSH_ASKPASS_REQUIRE: 'force' },
+      env: { ...process.env, SSH_ASKPASS: ask, SSH_ASKPASS_REQUIRE: ask ? 'force' : 'never' },
     },
   );
-  return new Session(proc, notify);
+  return new Session(proc, notify, !ask);
 }
 function activate(context) {
   const files = new Files();
@@ -95,10 +112,199 @@ function activate(context) {
   folderButton.text = '$(folder-opened) 本地文件夹';
   folderButton.command = 'polarisFiles.local';
   folderButton.tooltip = '选择 Windows 本机文件夹，文件保留在原位置';
-  let terminal;
+  let terminal, terminalSession, asking, refreshTimer, explorerRefresh;
+  let refreshSeconds = 0;
   let connecting,
     starting,
-    disposed = false;
+    disposed = false,
+    firstOpenChecked = false;
+  function askConnection(current, token, manual = false) {
+    if (asking) return asking;
+    const cancelled = () => disposed || token?.isCancellationRequested;
+    const pending = async () => {
+      const configuredFile = ws.getConfiguration('remote.SSH').inspect('configFile')?.globalValue;
+      const candidate =
+        typeof configuredFile === 'string'
+          ? configuredFile.trim().replace(/^~[\\/]/, process.env.USERPROFILE + '/')
+          : '';
+      const defaultFile = join(process.env.USERPROFILE, '.ssh', 'config');
+      const customFile =
+        isAbsolute(candidate) && normalize(candidate).toLowerCase() !== defaultFile.toLowerCase()
+          ? candidate
+          : undefined;
+      const [aliases, customAliases] = await Promise.all([
+        listAliases(),
+        customFile ? listAliases(customFile) : [],
+      ]);
+      if (cancelled()) return;
+      const existing = [
+        ...aliases.map((alias) => ({ label: alias, alias, description: '系统 SSH 配置' })),
+        ...customAliases.map((alias) => ({
+          label: alias,
+          alias,
+          configFile: customFile,
+          description: 'Remote - SSH 配置',
+        })),
+      ];
+      if (
+        current?.alias &&
+        !existing.some(
+          ({ alias, configFile }) => alias === current.alias && configFile === current.configFile,
+        )
+      )
+        existing.unshift({
+          label: current.alias,
+          alias: current.alias,
+          configFile: current.configFile,
+          description: '当前连接',
+        });
+      if (existing.length || customFile || manual) {
+        const choices = [
+          ...existing,
+          { label: '输入其他 SSH 别名…', enterAlias: true },
+          ...(customFile
+            ? [{ label: '输入自定义配置中的别名…', configFile: customFile, enterAlias: true }]
+            : []),
+          { label: '新建工作台连接…', create: true },
+        ];
+        const choice = await win.showQuickPick(
+          choices,
+          {
+            title: '配置北极星连接',
+            placeHolder: '选择原来的 Host 别名，或新建连接',
+          },
+          token,
+        );
+        if (!choice || cancelled()) return;
+        if (!choice.create) {
+          const value = choice.enterAlias
+            ? await win.showInputBox(
+                {
+                  title: '使用已有 SSH 配置',
+                  prompt: '输入 SSH 配置文件中 Host 后的别名。',
+                  validateInput: (name) =>
+                    validAlias(name.trim()) ? undefined : '请输入有效的 Host 别名。',
+                },
+                token,
+              )
+            : choice.alias;
+          if (value === undefined || cancelled()) return;
+          const target = await existingTarget(value.trim(), choice.configFile);
+          if (cancelled()) return;
+          const confirm = '使用此配置';
+          const selected = await win.showInformationMessage(
+            '让北极星工作台使用 ' + target.alias + '？',
+            {
+              modal: true,
+              detail:
+                '主机 ' +
+                target.host +
+                '，端口 ' +
+                target.port +
+                '\n用户名 ' +
+                target.username +
+                '\n\n工作台将通过系统 SSH 沿用这个别名。',
+            },
+            confirm,
+          );
+          if (selected !== confirm || cancelled()) return;
+          await context.globalState.update(connectionKey, {
+            alias: target.alias,
+            ...(choice.configFile ? { configFile: choice.configFile } : {}),
+          });
+          return target;
+        }
+      }
+      const host = await win.showInputBox(
+        {
+          title: '配置北极星 · 1/2 主机地址',
+          prompt: '填写堡垒机 IPv4 地址。登录节点 IP 填在下一步。',
+          value: current?.host && isIPv4(current.host) ? current.host : defaultHost,
+          ignoreFocusOut: true,
+          validateInput: (value) => (isIPv4(value.trim()) ? undefined : '请输入有效的 IPv4 地址。'),
+        },
+        token,
+      );
+      if (host === undefined || cancelled()) return;
+      const username = await win.showInputBox(
+        {
+          title: '配置北极星 · 2/2 登录用户名',
+          prompt: '填写完整的三段式用户名，不要输入密码或动态码。',
+          placeHolder: '登录账号/登录节点IP/系统账号',
+          value: current?.username || '',
+          ignoreFocusOut: true,
+          validateInput: (value) =>
+            validUsername(value.trim())
+              ? undefined
+              : '请填写 登录账号/登录节点IP/系统账号，保留两条斜杠。',
+        },
+        token,
+      );
+      if (username === undefined || cancelled()) return;
+      const data = { host: host.trim(), username: username.trim() };
+      const target = managedTarget(data);
+      await context.globalState.update(connectionKey, data);
+      return target;
+    };
+    asking = pending().finally(() => {
+      asking = undefined;
+    });
+    return asking;
+  }
+  async function getTarget(token) {
+    if (asking) return asking;
+    const saved = context.globalState.get(connectionKey);
+    if (saved?.alias) return existingTarget(saved.alias, saved.configFile);
+    return saved ? managedTarget(saved) : askConnection(undefined, token);
+  }
+  function checkFirstOpen() {
+    if (
+      firstOpenChecked ||
+      disposed ||
+      !ws.isTrusted ||
+      vscode.env.remoteName ||
+      !getRoots().some((folder) => folder.uri.authority === 'home')
+    )
+      return;
+    firstOpenChecked = true;
+    if (context.globalState.get(connectionKey)) return;
+    async function setup() {
+      if ((await askConnection()) && !disposed && !connecting)
+        await cmd.executeCommand('polarisFiles.connect');
+    }
+    void setup().catch((error) => {
+      if (!disposed) win.showErrorMessage('北极星 · ' + error.message);
+    });
+  }
+  function refreshExplorer() {
+    if (!explorerRefresh) {
+      explorerRefresh = Promise.resolve(
+        cmd.executeCommand('workbench.files.action.refreshFilesExplorer'),
+      ).finally(() => {
+        explorerRefresh = undefined;
+      });
+    }
+    return explorerRefresh;
+  }
+  function updateRefreshTimer() {
+    const setting = ws
+      .getConfiguration('polarisFiles')
+      .get('refreshInterval', defaultRefreshSeconds);
+    const interval =
+      Number.isInteger(setting) && setting >= 0 && setting <= 2147483
+        ? setting
+        : defaultRefreshSeconds;
+    const seconds = files.online && ws.isTrusted && getRoots().length ? interval : 0;
+    if (seconds === refreshSeconds) return;
+    clearInterval(refreshTimer);
+    refreshSeconds = seconds;
+    if (!seconds) return;
+    refreshTimer = setInterval(() => {
+      if (disposed || !files.online || !ws.isTrusted || files.writes.size || explorerRefresh)
+        return;
+      void refreshExplorer().catch(() => log('自动刷新文件树失败'));
+    }, seconds * 1000);
+  }
   function update() {
     if (disposed) return;
     const here = getRoots().length > 0;
@@ -125,9 +331,11 @@ function activate(context) {
     else folderButton.hide();
     if (files.online) shellButton.show();
     else shellButton.hide();
+    updateRefreshTimer();
   }
-  function nativeTerminal() {
-    if (!ws.isTrusted) return;
+  function nativeTerminal(session) {
+    if (!ws.isTrusted || !session?.target) return;
+    terminalSession = session;
     terminal = win.createTerminal({
       name: '北极星 Linux · SSH',
       shellPath: sshExe,
@@ -135,11 +343,12 @@ function activate(context) {
         '-t',
         '-a',
         '-x',
+        ...session.target.options,
         '-o',
         'ClearAllForwardings=yes',
         '-o',
         'StrictHostKeyChecking=yes',
-        'pku-polaris',
+        session.target.alias,
       ],
       cwd: process.env.USERPROFILE,
       isTransient: true,
@@ -148,22 +357,23 @@ function activate(context) {
     terminal.show();
   }
   async function showShell() {
-    if (terminal && win.terminals.includes(terminal)) {
+    const session = files.session;
+    if (terminal && terminalSession === session && win.terminals.includes(terminal)) {
       terminal.show();
       return;
     }
-    const session = files.session;
     if (!files.online || !session?.client) {
-      nativeTerminal();
+      nativeTerminal(session);
       return;
     }
     const pty = terminalPty(vscode, session.client, (state) => {
       log('terminal ' + state);
       if (state === 'DENIED' && files.session === session && !disposed) {
         win.showWarningMessage('SSH 未能共用第二个会话。已保留文件树，将在独立终端中登录。');
-        nativeTerminal();
+        nativeTerminal(session);
       }
     });
+    terminalSession = session;
     terminal = win.createTerminal({
       name: '北极星 Linux',
       pty,
@@ -247,15 +457,14 @@ function activate(context) {
     if (!ws.updateWorkspaceFolders((ws.workspaceFolders || []).length, 0, { uri, name }))
       throw Error('无法添加目录，请先打开北极星工作区。');
   }
-  async function login(viaSSH = workbench() ? 'shared' : sshWindow()) {
+  async function login(viaSSH = workbench() ? 'auto' : sshWindow()) {
     if (!ws.isTrusted) throw Error('此窗口处于受限模式，未发起连接。');
     if (files.online) return files.session;
     if (connecting) return connecting;
     connecting = win.withProgress(
       { location: vscode.ProgressLocation.Notification, title: '连接北极星', cancellable: true },
       async (progress, token) => {
-        const shared = viaSSH === 'shared';
-        log(shared ? 'start SHARED' : viaSSH ? 'start SSH_FILES' : 'start SFTP');
+        let shared = false;
         const trace = (state) => {
           log('phase ' + state);
           const msg = {
@@ -281,8 +490,30 @@ function activate(context) {
         };
         update();
         try {
+          const target = await getTarget(token);
+          if (!target || disposed || token.isCancellationRequested)
+            throw err('CANCEL', '已取消连接。');
+          shared = viaSSH === 'auto' && target.managed;
+          log(shared ? 'start SHARED' : viaSSH ? 'start SSH_FILES' : 'start SFTP');
           if (shared) {
-            const cfg = await profile();
+            const cfg = await sharedProfile(
+              target,
+              target.managed
+                ? async (fingerprint, type) => {
+                    if (disposed || token.isCancellationRequested) return false;
+                    const action = '指纹一致，保存并继续';
+                    const choice = await win.showWarningMessage(
+                      '首次连接 ' + target.host,
+                      {
+                        modal: true,
+                        detail: '请向北极星管理员核对主机指纹。\n\n' + type + ' ' + fingerprint,
+                      },
+                      action,
+                    );
+                    return choice === action && !disposed && !token.isCancellationRequested;
+                  }
+                : undefined,
+            );
             client = await authenticate(
               cfg,
               (prompt) =>
@@ -295,7 +526,11 @@ function activate(context) {
             );
             if (disposed || token.isCancellationRequested) throw Error('已取消连接。');
             s = await sharedFiles(client, trace);
-          } else s = newSession(trace, viaSSH);
+          } else {
+            if (target.managed) await sharedProfile(target);
+            s = newSession(trace, viaSSH, target);
+          }
+          s.target = target;
           starting = s;
           cancel = token.onCancellationRequested(() => s.stop());
           await s.waitForSubsystem();
@@ -315,6 +550,7 @@ function activate(context) {
           };
           return s;
         } catch (e) {
+          if (shared) e.sharedConnection = true;
           log('SFTP unavailable: ' + String(e.code || 'unknown'));
           s?.stop();
           client?.end();
@@ -333,12 +569,12 @@ function activate(context) {
       update();
     }
   }
-  async function mount(viaSSH = workbench() ? 'shared' : sshWindow()) {
+  async function mount(viaSSH = workbench() ? 'auto' : sshWindow()) {
     await login(viaSSH);
     add(root, '北极星 · 远程主目录');
     files.refresh();
     await cmd.executeCommand('workbench.files.action.focusFilesExplorer');
-    await cmd.executeCommand('workbench.files.action.refreshFilesExplorer');
+    await refreshExplorer();
     try {
       await cmd.executeCommand('revealInExplorer', root);
     } catch {}
@@ -371,6 +607,13 @@ function activate(context) {
   }
   const actions = {
     connect: () => mount(),
+    configure: async () => {
+      if (files.online || connecting) throw Error('请先断开当前文件连接，再修改配置。');
+      if (ws.textDocuments.some((doc) => doc.uri.scheme === scheme && doc.isDirty))
+        throw Error('请先处理未保存的远程文件，再切换连接。');
+      const current = context.globalState.get(connectionKey);
+      if (await askConnection(current, undefined, true)) await mount();
+    },
     viaSSH: () => mount(true),
     viaSubsystem: () => mount(false),
     open,
@@ -382,7 +625,7 @@ function activate(context) {
     refresh: async () => {
       if (!files.online) return mount();
       files.refresh();
-      await cmd.executeCommand('workbench.files.action.refreshFilesExplorer');
+      await refreshExplorer();
     },
   };
   context.subscriptions.push(
@@ -392,14 +635,27 @@ function activate(context) {
     shellButton,
     folderButton,
     win.onDidCloseTerminal((t) => {
-      if (terminal === t) terminal = undefined;
+      if (terminal === t) {
+        terminal = undefined;
+        terminalSession = undefined;
+      }
     }),
-    ws.onDidChangeWorkspaceFolders(update),
-    ws.onDidGrantWorkspaceTrust(update),
+    ws.onDidChangeWorkspaceFolders(() => {
+      update();
+      checkFirstOpen();
+    }),
+    ws.onDidGrantWorkspaceTrust(() => {
+      update();
+      checkFirstOpen();
+    }),
+    ws.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration(refreshSetting)) updateRefreshTimer();
+    }),
     ws.registerFileSystemProvider(scheme, files, { isCaseSensitive: true, isReadonly: false }),
     {
       dispose() {
         disposed = true;
+        clearInterval(refreshTimer);
         starting?.stop();
       },
     },
@@ -416,7 +672,7 @@ function activate(context) {
         } catch (e) {
           if (e.code === 'CANCEL') return;
           if (
-            workbench() &&
+            e.sharedConnection &&
             !files.online &&
             !['viaSSH', 'viaSubsystem'].includes(id) &&
             ['AUTH', 'SSH', 'CLOSED', 'CHANNEL', 'TIME', 'OFF'].includes(e.code)
@@ -430,6 +686,7 @@ function activate(context) {
     );
   }
   update();
+  checkFirstOpen();
   log(
     'registered v' +
       context.extension.packageJSON.version +

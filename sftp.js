@@ -70,7 +70,7 @@ const messages = {
 const isDir = (a) => (a.mode & 0xf000) === 0x4000;
 const isLink = (a) => (a.mode & 0xf000) === 0xa000;
 class Session {
-  constructor(proc, notify = () => {}) {
+  constructor(proc, notify = () => {}, batchMode = false) {
     this.proc = proc;
     this.id = 0;
     this.pending = new Map();
@@ -119,7 +119,9 @@ class Session {
         this.sshError = '无法启动 OpenSSH 登录对话框，请检查 Git for Windows。';
       } else if (/permission denied|authentication failed/i.test(t)) {
         this.step('DENIED');
-        this.sshError = '登录或节点授权失败，请检查认证信息和系统账号。';
+        this.sshError = batchMode
+          ? '系统 SSH 未能使用现有密钥完成认证。若此配置需要输入密码或密钥口令，请安装 Git for Windows。'
+          : '登录或节点授权失败，请检查认证信息和系统账号。';
       } else if (/timed out|no route|connection refused|unreachable/i.test(t)) {
         this.step('TIMEOUT');
         this.sshError = '连接等待超时，请检查 VPN 并及时完成认证。';
@@ -133,7 +135,7 @@ class Session {
             {
               LOGIN: '登录完成前连接已关闭。请在独立的 OpenSSH 认证弹窗中完成登录。',
               SUBSYSTEM:
-                '已通过 SSH 认证，但未收到 SFTP 应答。请用本地 sftp pku-polaris 核实该入口。',
+                '已通过 SSH 认证，但未收到 SFTP 应答。请用本地 sftp 和当前别名核实该入口。',
               ACCEPTED: '服务器已接受 SFTP 请求，但未完成协议握手。',
               INIT: '服务端接受了 SFTP 请求，尚未回复版本信息就断开了连接。',
               HOME: '已接通 SFTP，但读取主目录时连接关闭。',

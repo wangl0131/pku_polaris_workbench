@@ -1,56 +1,8 @@
 'use strict';
 const { Client } = require('ssh2');
-const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
-const { join } = require('node:path');
 const { EventEmitter } = require('node:events');
 const { Session, err } = require('./sftp');
-const run = promisify(execFile);
 const SERVER = '/usr/libexec/openssh/sftp-server';
-const { isIPv4 } = require('node:net');
-async function profile() {
-  const cwd = process.env.USERPROFILE;
-  const opts = { cwd, windowsHide: true, timeout: 8000, maxBuffer: 128 * 1024 };
-  const bin = join(process.env.SystemRoot || process.env.windir, 'System32', 'OpenSSH');
-  let config, lines;
-  try {
-    config = (await run(join(bin, 'ssh.exe'), ['-G', '-T', 'pku-polaris'], opts)).stdout;
-  } catch {
-    throw err('CONFIG', '无法核实本地 SSH 配置或已信任的主机公钥。请先用系统 SSH 核对。');
-  }
-  const item = (name) => config.match(new RegExp('^' + name + ' (.+)$', 'm'))?.[1].trim();
-  const username = item('user'),
-    host = item('hostname');
-  if (
-    !isIPv4(host || '') ||
-    item('port') !== '22' ||
-    !/^[-.\w]+\/[\d.]+\/[-.\w]+$/.test(username || '') ||
-    item('proxyjump') ||
-    item('proxycommand')
-  )
-    throw err('CONFIG', '请检查 pku-polaris 的堡垒机 IPv4 地址、端口和用户名格式。');
-  try {
-    lines = (
-      await run(
-        join(bin, 'ssh-keygen.exe'),
-        ['-F', host, '-f', join(cwd, '.ssh', 'known_hosts')],
-        opts,
-      )
-    ).stdout;
-  } catch {
-    throw err('KEY', '请先用 ssh pku-polaris 核对并信任主机指纹。');
-  }
-  if (/^@revoked /m.test(lines))
-    throw err('KEY', '检测到已撤销的主机密钥。请先向北极星管理员核对。');
-  const keys = lines
-    .split(/\r?\n/)
-    .filter((l) => l && !/^[#@]/.test(l))
-    .map((l) => l.trim().split(/\s+/))
-    .filter((a) => a[2] && /^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp\d+)$/.test(a[1]))
-    .map((a) => Buffer.from(a[2], 'base64'));
-  if (!keys.length) throw err('KEY', '没有找到已信任的北极星主机公钥。');
-  return { host, port: 22, username, keys };
-}
 
 // Only a live SSH connection is shared. Nothing is written to settings or a
 // password store, and credentials are not given to any terminal process.
@@ -116,13 +68,23 @@ function authenticate(cfg, ask, notify, token) {
         readyTimeout: 150000,
         keepaliveInterval: 30000,
         keepaliveCountMax: 3,
-        hostVerifier: (key) => {
+        hostVerifier: (key, verify) => {
           verified = keys.some((k) => k.length === key.length && k.equals(key));
-          if (!verified)
-            queueMicrotask(() =>
-              fail('KEY', '堡垒机公钥与 known_hosts 不一致。已停止连接，请核对主机。'),
+          if (verified) return true;
+          if (keys.length || !cfg.approveHostKey) {
+            queueMicrotask(() => fail('KEY', '堡垒机公钥与已核对的记录不一致。请联系平台核对。'));
+            return false;
+          }
+          cfg
+            .approveHostKey(key, () => !ended && !finished)
+            .then(
+              () => {
+                if (ended || finished) return;
+                verified = true;
+                verify(true);
+              },
+              (error) => fail(error.code || 'KEY', error.message),
             );
-          return verified;
         },
         authHandler(methods, _partial, next) {
           if (!verified || ended || attempt) return false;
@@ -270,4 +232,4 @@ function terminalPty(vscode, client, report) {
     },
   };
 }
-module.exports = { profile, authenticate, sharedFiles, terminalPty };
+module.exports = { authenticate, sharedFiles, terminalPty };

@@ -3,7 +3,7 @@
   "displayName": "北极星工作台",
   "description": "在 VS Code 中浏览和编辑北极星文件，打开 Linux 终端。",
   "publisher": "local-pku-tools",
-  "version": "2.0.2",
+  "version": "2.2.0",
   "dependencies": {
     "ssh2": "1.17.0"
   },
@@ -29,6 +29,18 @@
     }
   },
   "contributes": {
+    "configuration": {
+      "title": "北极星工作台",
+      "properties": {
+        "polarisFiles.refreshInterval": {
+          "type": "integer",
+          "default": 8,
+          "minimum": 0,
+          "maximum": 2147483,
+          "description": "连接后自动刷新远程文件树的间隔，单位为秒。设为 0 可关闭自动刷新。"
+        }
+      }
+    },
     "commands": [
       {
         "command": "polarisFiles.connect",
@@ -40,6 +52,11 @@
         "command": "polarisFiles.viaSSH",
         "category": "北极星",
         "title": "使用系统 SSH 连接"
+      },
+      {
+        "command": "polarisFiles.configure",
+        "category": "北极星",
+        "title": "配置连接"
       },
       {
         "command": "polarisFiles.viaSubsystem",
@@ -117,7 +134,7 @@
     }
   },
   "scripts": {
-    "test": "node tests/sftp.cjs && node tests/shared.cjs",
+    "test": "node tests/sftp.cjs && node tests/shared.cjs && node tests/ssh.cjs",
     "build": "pwsh -NoProfile -File scripts/build.ps1"
   }
 }
